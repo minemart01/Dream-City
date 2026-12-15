@@ -1,0 +1,6 @@
+{
+  "name": "Dream City",
+  "description": "A 3D cartoon-style city-building and management simulation starting from farmland and a rural settlement.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
