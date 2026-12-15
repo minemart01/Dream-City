@@ -1,44 +1,71 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AuthScreen } from './components/AuthScreen';
 import { CityViewport } from './components/CityViewport';
+import { ExitConfirmModal } from './components/ExitConfirmModal';
 import { GameHUD } from './components/GameHUD';
+import { HomePage } from './components/HomePage';
 import { MultiplayerModal } from './components/MultiplayerModal';
+import { MyWorldsScreen } from './components/MyWorldsScreen';
+import { ProfileScreen } from './components/ProfileScreen';
+import { SettingsScreen } from './components/SettingsScreen';
 import { gameAudio } from './game/audio';
 import {
   formatRupees,
   LAND_EXPANSION_TIERS,
   STRUCTURE_CATALOG,
 } from './game/catalog';
+import {
+  loadUserSettings,
+  saveUserSettings,
+} from './game/settings';
 import type {
   ActiveTool,
+  AvatarIconId,
   BuildCategory,
   CameraPreset,
+  CityDeletionRequest,
   CityMemberInfo,
   CitySummary,
   CityWorldState,
+  DeletionNotification,
+  GameMode,
   PendingMutationAction,
   PersistentCitySession,
   PlayerProfile,
   SaveSyncStatus,
   ToastNotice,
+  UserSettings,
   WeatherType,
 } from './game/types';
 import {
+  applyMutationActionToWorld,
+  applyMutationQueueToWorld,
   canPlaceStructure,
   createInitialCityState,
+  makeStructureId,
   placeStructureInState,
   removeStructureInState,
 } from './game/worldState';
 import {
+  cancelMultiplayerWorldDeletion,
   CityApiError,
+  confirmSoloWorldDeletion,
   createSharedCity,
+  fetchPendingDeletions,
   fetchServerHealth,
   joinSharedCity,
   leaveSharedCity,
   listMyCities,
   loadSharedCity,
+  markDeletionNoticeRead,
   mutateSharedCity,
+  requestMultiplayerWorldDeletion,
+  requestSoloWorldDeletion,
+  respondMultiplayerWorldDeletion,
   type ServerHealthStatus,
   syncPlayerProfile,
+  trackCityPlayTime,
+  verifySoloWorldDeletionCode,
 } from './services/cityApi';
 import {
   isSupabaseBrowserConfigured,
@@ -48,11 +75,31 @@ import {
 const LAST_CITY_KEY = 'dream_city_last_city_id';
 const PENDING_QUEUE_PREFIX = 'dream_city_pending_ops_';
 
+type AppScreen =
+  | 'boot'
+  | 'auth'
+  | 'home'
+  | 'worlds'
+  | 'settings'
+  | 'profile'
+  | 'playing';
+
 function makeOpId(): string {
   return `op_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export default function App() {
+  // Stage 2.5 App Navigation & User Preferences
+  const [screen, setScreen] = useState<AppScreen>(() =>
+    isSupabaseBrowserConfigured ? 'boot' : 'auth'
+  );
+  const [userSettings, setUserSettings] = useState<UserSettings>(() =>
+    loadUserSettings()
+  );
+  const [exitModalOpen, setExitModalOpen] = useState(false);
+  const [exitedScreen, setExitedScreen] = useState(false);
+  const [savingBeforeExit, setSavingBeforeExit] = useState(false);
+
   // Stage 1 Core 3D City State
   const [worldState, setWorldState] = useState<CityWorldState>(() =>
     createInitialCityState()
@@ -77,10 +124,9 @@ export default function App() {
     seq: number;
   } | null>(null);
   const [economyRunning, setEconomyRunning] = useState(true);
-  const [muted, setMuted] = useState(false);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
 
-  // Stage 2 Auth, Persistence & 3-Player Multiplayer State
+  // Stage 2 & 2.5 Auth, Persistence, Worlds & Deletion State
   const [serverHealth, setServerHealth] = useState<ServerHealthStatus | null>(
     null
   );
@@ -90,6 +136,12 @@ export default function App() {
   const [activeCity, setActiveCity] = useState<PersistentCitySession | null>(
     null
   );
+  const [pendingDeletions, setPendingDeletions] = useState<
+    CityDeletionRequest[]
+  >([]);
+  const [deletionNotifications, setDeletionNotifications] = useState<
+    DeletionNotification[]
+  >([]);
   const [onlineMemberIds, setOnlineMemberIds] = useState<Set<string>>(
     new Set()
   );
@@ -109,15 +161,45 @@ export default function App() {
   const accessTokenRef = useRef<string | null>(null);
   const pendingQueueRef = useRef<PendingMutationAction[]>([]);
   const flushingRef = useRef(false);
+  const flushPromiseRef = useRef<Promise<void> | null>(null);
   const worldStateRef = useRef<CityWorldState>(worldState);
+  const screenRef = useRef<AppScreen>(screen);
+  const selectedStructureIdRef = useRef<string | null>(selectedStructureId);
   const realtimeChannelRef = useRef<ReturnType<
     NonNullable<typeof supabase>['channel']
   > | null>(null);
 
-  activeCityRef.current = activeCity;
   accessTokenRef.current = accessToken;
-  pendingQueueRef.current = pendingQueue;
-  worldStateRef.current = worldState;
+  screenRef.current = screen;
+  selectedStructureIdRef.current = selectedStructureId;
+
+  // Apply Dark/Light theme and Audio settings globally
+  useEffect(() => {
+    const root = document.documentElement;
+    if (userSettings.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    gameAudio.muted = !userSettings.sfxEnabled;
+    gameAudio.setMusicEnabled(userSettings.musicEnabled);
+    saveUserSettings(userSettings);
+  }, [userSettings]);
+
+  // Unlock background music gracefully on first user interaction if enabled
+  useEffect(() => {
+    const unlock = () => {
+      if (userSettings.musicEnabled) {
+        gameAudio.startMusic();
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { once: true });
+    return () => window.removeEventListener('pointerdown', unlock);
+  }, [userSettings.musicEnabled]);
+
+  const handleUpdateSettings = useCallback((patch: Partial<UserSettings>) => {
+    setUserSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
 
   const pushToast = useCallback(
     (message: string, tone: ToastNotice['tone'] = 'info') => {
@@ -149,132 +231,250 @@ export default function App() {
     []
   );
 
-  const applyServerSession = useCallback((session: PersistentCitySession) => {
-    setActiveCity(session);
-    setWorldState(session.world);
-    setLastSavedAt(session.updatedAt);
-    setSaveStatus('saved');
-    setLastSaveError(null);
-    try {
-      localStorage.setItem(LAST_CITY_KEY, session.cityId);
-    } catch {
-      // Ignore storage error
-    }
+  const commitActiveCity = useCallback(
+    (session: PersistentCitySession | null) => {
+      activeCityRef.current = session;
+      setActiveCity(session);
+    },
+    []
+  );
+
+  const commitWorldState = useCallback(
+    (
+      nextOrUpdater:
+        | CityWorldState
+        | ((prev: CityWorldState) => CityWorldState)
+    ): CityWorldState => {
+      const next =
+        typeof nextOrUpdater === 'function'
+          ? nextOrUpdater(worldStateRef.current)
+          : nextOrUpdater;
+      worldStateRef.current = next;
+      setWorldState(next);
+      return next;
+    },
+    []
+  );
+
+  const commitPendingQueue = useCallback(
+    (cityId: string | null, next: PendingMutationAction[]) => {
+      pendingQueueRef.current = next;
+      setPendingQueue(next);
+      persistPendingQueueBuffer(cityId, next);
+    },
+    [persistPendingQueueBuffer]
+  );
+
+  const applyServerSession = useCallback(
+    (session: PersistentCitySession) => {
+      commitActiveCity(session);
+      const queued = pendingQueueRef.current;
+      const nextWorld =
+        queued.length > 0
+          ? applyMutationQueueToWorld(session.world, queued)
+          : session.world;
+      commitWorldState(nextWorld);
+      setLastSavedAt(session.updatedAt);
+      setSaveStatus(queued.length > 0 ? 'unsaved' : 'saved');
+      setLastSaveError(null);
+      try {
+        localStorage.setItem(LAST_CITY_KEY, session.cityId);
+      } catch {
+        // Ignore storage error
+      }
+    },
+    [commitActiveCity, commitWorldState]
+  );
+
+  const refreshCitiesAndDeletions = useCallback(async (token: string) => {
+    const [cities, delData] = await Promise.all([
+      listMyCities(token),
+      fetchPendingDeletions(token).catch(() => ({
+        requests: [],
+        notifications: [],
+      })),
+    ]);
+    setMyCities(cities);
+    setPendingDeletions(delData.requests);
+    setDeletionNotifications(delData.notifications);
+    return { cities, delData };
   }, []);
 
   const flushPendingMutations = useCallback(async () => {
-    if (flushingRef.current) return;
-    const city = activeCityRef.current;
-    const token = accessTokenRef.current;
-    if (!city || !token) return;
-
-    const queue = pendingQueueRef.current;
-    if (queue.length === 0) return;
-
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setSaveStatus('offline');
-      setLastSaveError(
-        'No internet connection. Pending changes will retry once online.'
-      );
-      return;
+    if (flushPromiseRef.current) {
+      return flushPromiseRef.current;
     }
 
-    flushingRef.current = true;
-    setSaveStatus('saving');
-    setLastSaveError(null);
+    const runFlush = async () => {
+      if (flushingRef.current) return;
+      const city = activeCityRef.current;
+      const token = accessTokenRef.current;
+      if (!city || !token) return;
+      if (pendingQueueRef.current.length === 0) return;
 
-    try {
-      let currentSession = city;
-      let remaining = [...queue];
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setSaveStatus('offline');
+        setLastSaveError(
+          'No internet connection. Pending changes will retry once online.'
+        );
+        return;
+      }
 
-      while (remaining.length > 0) {
-        const nextOp = remaining[0];
-        try {
-          currentSession = await mutateSharedCity(
-            token,
-            currentSession.cityId,
-            currentSession.saveVersion,
-            nextOp
-          );
-          remaining = remaining.slice(1);
-          setPendingQueue(remaining);
-          persistPendingQueueBuffer(currentSession.cityId, remaining);
-          applyServerSession(currentSession);
+      flushingRef.current = true;
+      setSaveStatus('saving');
+      setLastSaveError(null);
 
-          // Broadcast quick sync ping to online teammates
-          realtimeChannelRef.current?.send({
-            type: 'broadcast',
-            event: 'city-mutated',
-            payload: {
-              cityId: currentSession.cityId,
-              saveVersion: currentSession.saveVersion,
-            },
-          });
-        } catch (err) {
-          if (err instanceof CityApiError) {
-            if (err.isConflict && err.latestSession) {
-              // Refresh authoritative state so older writes never overwrite newer work
-              applyServerSession(err.latestSession);
-              remaining = remaining.slice(1);
-              setPendingQueue(remaining);
-              persistPendingQueueBuffer(err.latestSession.cityId, remaining);
-              pushToast(
-                'Conflict prevented: loaded newer city update from another player.',
-                'warning'
-              );
-              currentSession = err.latestSession;
-              continue;
+      const conflictRetries = new Map<string, number>();
+
+      try {
+        while (pendingQueueRef.current.length > 0) {
+          const currentSession = activeCityRef.current;
+          const activeToken = accessTokenRef.current;
+          if (!currentSession || !activeToken) break;
+
+          const nextOp = pendingQueueRef.current[0];
+
+          try {
+            const savedSession = await mutateSharedCity(
+              activeToken,
+              currentSession.cityId,
+              currentSession.saveVersion,
+              nextOp
+            );
+
+            // Only shift the completed op, preserving any newer ops queued while saving
+            const nextQueue =
+              pendingQueueRef.current[0]?.opId === nextOp.opId
+                ? pendingQueueRef.current.slice(1)
+                : pendingQueueRef.current.filter(
+                    (item) => item.opId !== nextOp.opId
+                  );
+            commitPendingQueue(savedSession.cityId, nextQueue);
+            applyServerSession(savedSession);
+            if (nextQueue.length > 0) {
+              setSaveStatus('saving');
             }
 
-            if (err.isNetworkError || !navigator.onLine) {
-              setSaveStatus('offline');
+            realtimeChannelRef.current?.send({
+              type: 'broadcast',
+              event: 'city-mutated',
+              payload: {
+                cityId: savedSession.cityId,
+                saveVersion: savedSession.saveVersion,
+              },
+            });
+          } catch (err) {
+            if (err instanceof CityApiError) {
+              if (err.isConflict && err.latestSession) {
+                const latest = err.latestSession;
+                const replayCheck = applyMutationActionToWorld(
+                  latest.world,
+                  nextOp
+                );
+                const retryCount = (conflictRetries.get(nextOp.opId) ?? 0) + 1;
+                conflictRetries.set(nextOp.opId, retryCount);
+
+                const canReplaySafely =
+                  replayCheck.applied &&
+                  retryCount <= 3 &&
+                  nextOp.type !== 'manual_save';
+
+                if (!canReplaySafely) {
+                  const nextQueue =
+                    pendingQueueRef.current[0]?.opId === nextOp.opId
+                      ? pendingQueueRef.current.slice(1)
+                      : pendingQueueRef.current.filter(
+                          (item) => item.opId !== nextOp.opId
+                        );
+                  commitPendingQueue(latest.cityId, nextQueue);
+                  pushToast(
+                    replayCheck.reason
+                      ? `Conflict prevented: ${replayCheck.reason}`
+                      : 'Conflict prevented: loaded newer city update from another player.',
+                    'warning'
+                  );
+                }
+
+                applyServerSession(latest);
+                if (pendingQueueRef.current.length > 0) {
+                  setSaveStatus('saving');
+                }
+                continue;
+              }
+
+              if (err.isNetworkError || !navigator.onLine) {
+                setSaveStatus('offline');
+                setLastSaveError(err.message);
+                pushToast(
+                  'Connection lost — unsaved changes queued for retry.',
+                  'error'
+                );
+                break;
+              }
+
+              // Transient server/auth error (5xx / 401): keep pending op for retry instead of deleting it
+              if (err.status >= 500 || err.status === 401 || err.status === 0) {
+                setSaveStatus('error');
+                setLastSaveError(err.message);
+                pushToast(
+                  'Could not save to server yet. Pending changes preserved for retry.',
+                  'error'
+                );
+                break;
+              }
+
+              // Permanent 4xx rejection (e.g. tile occupied or structure already removed): drop only this invalid op
+              const nextQueue =
+                pendingQueueRef.current[0]?.opId === nextOp.opId
+                  ? pendingQueueRef.current.slice(1)
+                  : pendingQueueRef.current.filter(
+                      (item) => item.opId !== nextOp.opId
+                    );
+              commitPendingQueue(currentSession.cityId, nextQueue);
               setLastSaveError(err.message);
-              pushToast(
-                'Connection lost — unsaved changes queued for retry.',
-                'error'
-              );
+              pushToast(err.message, 'error');
+              if (err.latestSession) {
+                applyServerSession(err.latestSession);
+              } else {
+                const refreshed = await loadSharedCity(
+                  activeToken,
+                  currentSession.cityId
+                ).catch(() => null);
+                if (refreshed) applyServerSession(refreshed);
+              }
+              if (pendingQueueRef.current.length > 0) {
+                setSaveStatus('saving');
+                continue;
+              }
+              setSaveStatus('error');
               break;
             }
 
-            // Validation error from server: discard rejected action & restore authoritative state
-            remaining = remaining.slice(1);
-            setPendingQueue(remaining);
-            persistPendingQueueBuffer(currentSession.cityId, remaining);
             setSaveStatus('error');
-            setLastSaveError(err.message);
-            pushToast(err.message, 'error');
-            if (err.latestSession) {
-              applyServerSession(err.latestSession);
-            } else {
-              const refreshed = await loadSharedCity(
-                token,
-                currentSession.cityId
-              ).catch(() => null);
-              if (refreshed) applyServerSession(refreshed);
-            }
+            setLastSaveError(
+              err instanceof Error ? err.message : 'Save failed.'
+            );
+            pushToast('Failed to save changes. Use Retry Save.', 'error');
             break;
           }
-
-          setSaveStatus('error');
-          setLastSaveError(
-            err instanceof Error ? err.message : 'Save failed.'
-          );
-          pushToast('Failed to save changes. Use Retry Save.', 'error');
-          break;
         }
+      } finally {
+        flushingRef.current = false;
+        flushPromiseRef.current = null;
       }
-    } finally {
-      flushingRef.current = false;
-    }
-  }, [applyServerSession, persistPendingQueueBuffer, pushToast]);
+    };
+
+    const p = runFlush();
+    flushPromiseRef.current = p;
+    return p;
+  }, [applyServerSession, commitPendingQueue, pushToast]);
 
   const enqueueMutation = useCallback(
     (action: PendingMutationAction) => {
       const city = activeCityRef.current;
       if (!city) return;
       const next = [...pendingQueueRef.current, action];
-      setPendingQueue(next);
-      persistPendingQueueBuffer(city.cityId, next);
+      commitPendingQueue(city.cityId, next);
       setSaveStatus(
         typeof navigator !== 'undefined' && !navigator.onLine
           ? 'offline'
@@ -282,7 +482,7 @@ export default function App() {
       );
       void flushPendingMutations();
     },
-    [flushPendingMutations, persistPendingQueueBuffer]
+    [commitPendingQueue, flushPendingMutations]
   );
 
   // 1. Check backend health on mount
@@ -308,6 +508,9 @@ export default function App() {
         pushToast('Connection restored — syncing city saves...', 'info');
         void flushPendingMutations();
       }
+      if (accessTokenRef.current) {
+        void refreshCitiesAndDeletions(accessTokenRef.current).catch(() => {});
+      }
     };
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
@@ -315,19 +518,28 @@ export default function App() {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
     };
-  }, [flushPendingMutations, pushToast]);
+  }, [flushPendingMutations, pushToast, refreshCitiesAndDeletions]);
 
-  // 3. Supabase Auth Session Lifecycle & Auto-Resume Last City
+  // 3. Supabase Auth Session Lifecycle -> Automatic Session Restore & Home Page Landing
   useEffect(() => {
-    if (!supabase) return;
+    const sbClient = supabase;
+    if (!sbClient) {
+      setScreen('auth');
+      return;
+    }
 
     const bootstrapSession = async (token: string | null) => {
       setAccessToken(token);
       if (!token) {
         setProfile(null);
         setMyCities([]);
-        setActiveCity(null);
+        commitActiveCity(null);
+        commitPendingQueue(null, []);
+        commitWorldState(createInitialCityState());
+        setPendingDeletions([]);
+        setDeletionNotifications([]);
         setSaveStatus('local-only');
+        setScreen('auth');
         return;
       }
 
@@ -336,54 +548,32 @@ export default function App() {
           isOnline: true,
         });
         setProfile(syncedProfile);
-        const cities = await listMyCities(token);
-        setMyCities(cities);
-
-        const lastCityId = localStorage.getItem(LAST_CITY_KEY);
-        if (lastCityId && cities.some((c) => c.id === lastCityId)) {
-          const loaded = await loadSharedCity(token, lastCityId);
-          applyServerSession(loaded);
-
-          // Check if there were queued offline mutations from an interrupted session
-          const bufferedRaw = localStorage.getItem(
-            `${PENDING_QUEUE_PREFIX}${lastCityId}`
-          );
-          if (bufferedRaw) {
-            try {
-              const buffered = JSON.parse(
-                bufferedRaw
-              ) as PendingMutationAction[];
-              if (Array.isArray(buffered) && buffered.length > 0) {
-                setPendingQueue(buffered);
-                setSaveStatus('unsaved');
-                window.setTimeout(() => void flushPendingMutations(), 400);
-              }
-            } catch {
-              localStorage.removeItem(`${PENDING_QUEUE_PREFIX}${lastCityId}`);
-            }
-          }
-        }
+        await refreshCitiesAndDeletions(token);
+        setScreen((prev) =>
+          prev === 'boot' || prev === 'auth' ? 'home' : prev
+        );
       } catch (err) {
         setAuthError(
           err instanceof Error
             ? err.message
             : 'Could not connect to Dream City server.'
         );
+        setScreen((prev) => (prev === 'boot' ? 'auth' : prev));
       }
     };
 
-    supabase.auth.getSession().then(({ data }) => {
+    sbClient.auth.getSession().then(({ data }) => {
       void bootstrapSession(data.session?.access_token ?? null);
     });
 
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: sub } = sbClient.auth.onAuthStateChange((_event, session) => {
       void bootstrapSession(session?.access_token ?? null);
     });
 
     return () => {
       sub.subscription.unsubscribe();
     };
-  }, [applyServerSession, flushPendingMutations]);
+  }, [refreshCitiesAndDeletions]);
 
   // 4. Mark player offline cleanly on tab close if signed in
   useEffect(() => {
@@ -404,7 +594,7 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, []);
 
-  // 5. Supabase Realtime Channel (Presence + Instant 3-Player Sync)
+  // 5. Supabase Realtime Channel for Active Shared City (Stage 2)
   useEffect(() => {
     const sbClient = supabase;
     if (!sbClient || !activeCity?.cityId || !profile) {
@@ -431,6 +621,13 @@ export default function App() {
       if (pendingQueueRef.current.length > 0 || flushingRef.current) return;
       try {
         const latest = await loadSharedCity(token, cityId);
+        // Re-check after async load so local builds queued mid-fetch are never overwritten
+        if (pendingQueueRef.current.length > 0 || flushingRef.current) {
+          if (latest.saveVersion > (activeCityRef.current?.saveVersion ?? 0)) {
+            applyServerSession(latest);
+          }
+          return;
+        }
         if (latest.saveVersion > (activeCityRef.current?.saveVersion ?? 0)) {
           applyServerSession(latest);
           pushToast(
@@ -462,6 +659,17 @@ export default function App() {
           filter: `id=eq.${cityId}`,
         },
         (payload) => {
+          if (payload.eventType === 'DELETE') {
+            commitActiveCity(null);
+            commitPendingQueue(cityId, []);
+            commitWorldState(createInitialCityState());
+            setScreen('worlds');
+            pushToast('This multiplayer world was deleted by consensus.', 'warning');
+            if (accessTokenRef.current) {
+              void refreshCitiesAndDeletions(accessTokenRef.current);
+            }
+            return;
+          }
           const newRow = payload.new as { save_version?: number } | undefined;
           void syncFromRemote(newRow?.save_version);
         }
@@ -507,14 +715,88 @@ export default function App() {
       sbClient.removeChannel(channel);
       realtimeChannelRef.current = null;
     };
-  }, [activeCity?.cityId, applyServerSession, profile, pushToast]);
+  }, [
+    activeCity?.cityId,
+    applyServerSession,
+    profile,
+    pushToast,
+    refreshCitiesAndDeletions,
+  ]);
 
-  // 6. Periodic Economy Cycle + Autosave Retry Timer
+  // 5b. Realtime Deletion Request & Notice Subscription for Signed-In Player
   useEffect(() => {
-    if (!economyRunning) return;
+    const sbClient = supabase;
+    if (!sbClient || !profile || !accessToken) return;
+
+    const delChannel = sbClient
+      .channel(`dream-city-deletions:${profile.id}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'city_deletion_requests' },
+        () => {
+          if (accessTokenRef.current) {
+            void refreshCitiesAndDeletions(accessTokenRef.current);
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'city_deletion_votes' },
+        () => {
+          if (accessTokenRef.current) {
+            void refreshCitiesAndDeletions(accessTokenRef.current);
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'city_deletion_notices',
+          filter: `recipient_id=eq.${profile.id}`,
+        },
+        () => {
+          if (accessTokenRef.current) {
+            void refreshCitiesAndDeletions(accessTokenRef.current);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      sbClient.removeChannel(delChannel);
+    };
+  }, [accessToken, profile, refreshCitiesAndDeletions]);
+
+  // 6. Active Play Time Tracking Heartbeat (when actively playing a saved world)
+  useEffect(() => {
+    if (screen !== 'playing' || !activeCity?.cityId || !accessToken) return;
+    const cityId = activeCity.cityId;
+    const timer = window.setInterval(() => {
+      const token = accessTokenRef.current;
+      if (!token || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        return;
+      }
+      trackCityPlayTime(token, cityId, 15)
+        .then((res) => {
+          setProfile((prev) =>
+            prev
+              ? { ...prev, totalPlayTimeSeconds: res.totalPlayTimeSeconds }
+              : prev
+          );
+        })
+        .catch(() => {});
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [accessToken, activeCity?.cityId, screen]);
+
+  // 7. Periodic Economy Cycle + Autosave Retry Timer
+  useEffect(() => {
+    if (!economyRunning || screen !== 'playing') return;
     const timer = window.setInterval(() => {
       if (activeCityRef.current) {
-        if (pendingQueueRef.current.length === 0) {
+        if (pendingQueueRef.current.length === 0 && !flushingRef.current) {
           enqueueMutation({
             opId: makeOpId(),
             type: 'cycle_income',
@@ -522,7 +804,7 @@ export default function App() {
           });
         }
       } else {
-        setWorldState((prev) => {
+        commitWorldState((prev) => {
           const delta = prev.metrics.netIncomePerCycle;
           if (delta === 0) return prev;
           return {
@@ -536,15 +818,15 @@ export default function App() {
       }
     }, 10000);
     return () => window.clearInterval(timer);
-  }, [economyRunning, enqueueMutation]);
+  }, [commitWorldState, economyRunning, enqueueMutation, screen]);
 
-  // Periodic autosave checkpoint every 20 seconds when in a shared city
+  // Periodic autosave checkpoint every 20 seconds when playing a saved city
   useEffect(() => {
-    if (!activeCity?.cityId) return;
+    if (screen !== 'playing' || !activeCity?.cityId) return;
     const timer = window.setInterval(() => {
       if (pendingQueueRef.current.length > 0) {
         void flushPendingMutations();
-      } else if (worldStateRef.current.autoCycleTime) {
+      } else if (worldStateRef.current.autoCycleTime && !flushingRef.current) {
         enqueueMutation({
           opId: makeOpId(),
           type: 'sync_settings',
@@ -555,23 +837,24 @@ export default function App() {
       }
     }, 20000);
     return () => window.clearInterval(timer);
-  }, [activeCity?.cityId, enqueueMutation, flushPendingMutations]);
+  }, [activeCity?.cityId, enqueueMutation, flushPendingMutations, screen]);
 
-  // Auto day/night visual progression
+  // Auto day/night visual progression when in playing mode
   useEffect(() => {
-    if (!worldState.autoCycleTime) return;
+    if (screen !== 'playing' || !worldState.autoCycleTime) return;
     const timer = window.setInterval(() => {
-      setWorldState((prev) => ({
+      commitWorldState((prev) => ({
         ...prev,
         timeOfDay: (prev.timeOfDay + 0.08) % 24,
       }));
     }, 250);
     return () => window.clearInterval(timer);
-  }, [worldState.autoCycleTime]);
+  }, [commitWorldState, screen, worldState.autoCycleTime]);
 
-  // Keyboard shortcuts: R to rotate build, Esc to inspect
+  // Keyboard shortcuts: R to rotate build, Esc to inspect (only while playing)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (screenRef.current !== 'playing') return;
       if (
         document.activeElement &&
         ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)
@@ -608,8 +891,9 @@ export default function App() {
   const handlePlaceAt = useCallback(
     (gx: number, gz: number) => {
       if (activeTool.mode !== 'build') return;
+      const currentWorld = worldStateRef.current;
       const check = canPlaceStructure(
-        worldState,
+        currentWorld,
         activeTool.kind,
         gx,
         gz,
@@ -621,18 +905,20 @@ export default function App() {
         return;
       }
 
+      const structureId = makeStructureId(activeTool.kind, gx, gz);
       const result = placeStructureInState(
-        worldState,
+        currentWorld,
         activeTool.kind,
         gx,
         gz,
-        buildRotation
+        buildRotation,
+        structureId
       );
       if (!result) return;
 
       const item = STRUCTURE_CATALOG[activeTool.kind];
       gameAudio.playBuild(Boolean(item.isRoad));
-      setWorldState(result.nextState);
+      commitWorldState(result.nextState);
       setSelectedStructureId(null);
       pushToast(
         `Built ${item.name} (-${formatRupees(item.cost)})`,
@@ -647,19 +933,20 @@ export default function App() {
           gx,
           gz,
           rotation: buildRotation,
+          structureId: result.placed.id,
         });
       }
     },
-    [activeTool, buildRotation, enqueueMutation, pushToast, worldState]
+    [activeTool, buildRotation, commitWorldState, enqueueMutation, pushToast]
   );
 
   const handleRemoveStructure = useCallback(
     (id: string) => {
-      const result = removeStructureInState(worldState, id);
+      const result = removeStructureInState(worldStateRef.current, id);
       if (!result) return;
       gameAudio.playBulldoze();
-      setWorldState(result.nextState);
-      if (selectedStructureId === id) {
+      commitWorldState(result.nextState);
+      if (selectedStructureIdRef.current === id) {
         setSelectedStructureId(null);
       }
       const item = STRUCTURE_CATALOG[result.removed.kind];
@@ -676,16 +963,17 @@ export default function App() {
         });
       }
     },
-    [enqueueMutation, pushToast, selectedStructureId, worldState]
+    [commitWorldState, enqueueMutation, pushToast]
   );
 
   const handleExpandLand = useCallback(() => {
+    const currentWorld = worldStateRef.current;
     const idx = LAND_EXPANSION_TIERS.findIndex(
-      (t) => t.radius === worldState.unlockedRadius
+      (t) => t.radius === currentWorld.unlockedRadius
     );
     if (idx < 0 || idx >= LAND_EXPANSION_TIERS.length - 1) return;
     const nextTier = LAND_EXPANSION_TIERS[idx + 1];
-    if (worldState.metrics.treasury < nextTier.cost) {
+    if (currentWorld.metrics.treasury < nextTier.cost) {
       gameAudio.playError();
       pushToast(
         `Need ${formatRupees(nextTier.cost)} to expand city land.`,
@@ -694,7 +982,7 @@ export default function App() {
       return;
     }
     gameAudio.playExpand();
-    setWorldState((prev) => ({
+    commitWorldState((prev) => ({
       ...prev,
       unlockedRadius: nextTier.radius,
       metrics: {
@@ -711,22 +999,13 @@ export default function App() {
         targetRadius: nextTier.radius,
       });
     }
-  }, [
-    enqueueMutation,
-    pushToast,
-    worldState.metrics.treasury,
-    worldState.unlockedRadius,
-  ]);
+  }, [commitWorldState, enqueueMutation, pushToast]);
 
   const handleToggleMute = useCallback(() => {
-    setMuted((prev) => {
-      const next = !prev;
-      gameAudio.muted = next;
-      return next;
-    });
-  }, []);
+    handleUpdateSettings({ sfxEnabled: !userSettings.sfxEnabled });
+  }, [handleUpdateSettings, userSettings.sfxEnabled]);
 
-  // Stage 2 Auth & City Lobby Handlers
+  // Stage 2 & 2.5 Auth Handlers
   const handleLogin = async (email: string, password: string) => {
     if (!supabase) return;
     setAuthBusy(true);
@@ -768,7 +1047,7 @@ export default function App() {
         setAuthInfo('Player account created and signed in!');
       } else {
         setAuthInfo(
-          'Account registered! Check your email inbox to confirm your address, then sign in.'
+          'Account registered! Check your email inbox to confirm your address, then login.'
         );
       }
     } catch (err) {
@@ -804,6 +1083,7 @@ export default function App() {
     if (!supabase) return;
     setAuthBusy(true);
     try {
+      await flushPendingMutations();
       if (accessToken) {
         await syncPlayerProfile(accessToken, { isOnline: false }).catch(
           () => {}
@@ -811,35 +1091,45 @@ export default function App() {
       }
       await supabase.auth.signOut();
       localStorage.removeItem(LAST_CITY_KEY);
-      setActiveCity(null);
+      commitActiveCity(null);
       setProfile(null);
       setMyCities([]);
-      setWorldState(createInitialCityState());
+      setPendingDeletions([]);
+      setDeletionNotifications([]);
+      commitPendingQueue(null, []);
+      commitWorldState(createInitialCityState());
       setSaveStatus('local-only');
-      setPendingQueue([]);
-      setAuthInfo('Signed out.');
+      setMultiplayerOpen(false);
+      setScreen('auth');
+      setAuthInfo('Logged out safely. Your worlds remain preserved.');
     } finally {
       setAuthBusy(false);
     }
   };
 
-  const handleUpdateDisplayName = async (displayName: string) => {
+  const handleUpdateProfile = async (opts: {
+    displayName?: string;
+    avatarColor?: string;
+    avatarIcon?: AvatarIconId;
+  }) => {
     if (!accessToken) return;
     setAuthBusy(true);
     setAuthError(null);
     try {
       const updated = await syncPlayerProfile(accessToken, {
-        displayName,
+        ...opts,
         isOnline: true,
       });
       setProfile(updated);
-      setAuthInfo('Display name updated.');
+      setAuthInfo('Profile updated.');
       if (activeCity) {
         const refreshed = await loadSharedCity(accessToken, activeCity.cityId);
         applyServerSession(refreshed);
       }
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Failed to update name.');
+      setAuthError(
+        err instanceof Error ? err.message : 'Failed to update profile.'
+      );
     } finally {
       setAuthBusy(false);
     }
@@ -850,32 +1140,40 @@ export default function App() {
     setAuthBusy(true);
     setAuthError(null);
     try {
-      const list = await listMyCities(accessToken);
-      setMyCities(list);
+      await refreshCitiesAndDeletions(accessToken);
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'Could not load saved cities.'
+        err instanceof Error ? err.message : 'Could not load saved worlds.'
       );
     } finally {
       setAuthBusy(false);
     }
   };
 
-  const handleCreateCity = async (name: string) => {
+  const handleCreateCity = async (
+    name: string,
+    gameMode: GameMode = 'multiplayer'
+  ) => {
     if (!accessToken) return;
     setAuthBusy(true);
     setAuthError(null);
     setAuthInfo(null);
     try {
-      const session = await createSharedCity(accessToken, name);
+      const session = await createSharedCity(accessToken, name, gameMode);
+      commitPendingQueue(session.cityId, []);
       applyServerSession(session);
-      const list = await listMyCities(accessToken);
-      setMyCities(list);
-      pushToast(`Created ${name} (${session.inviteCode})`, 'success');
+      await refreshCitiesAndDeletions(accessToken);
+      pushToast(
+        gameMode === 'solo'
+          ? `Created Solo World: ${name}`
+          : `Created ${name} (${session.inviteCode})`,
+        'success'
+      );
       setMultiplayerOpen(false);
+      setScreen('playing');
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'Failed to create shared city.'
+        err instanceof Error ? err.message : 'Failed to create world.'
       );
     } finally {
       setAuthBusy(false);
@@ -889,14 +1187,15 @@ export default function App() {
     setAuthInfo(null);
     try {
       const session = await joinSharedCity(accessToken, inviteCode);
+      commitPendingQueue(session.cityId, []);
       applyServerSession(session);
-      const list = await listMyCities(accessToken);
-      setMyCities(list);
+      await refreshCitiesAndDeletions(accessToken);
       pushToast(`Joined ${session.world.cityName}!`, 'success');
       setMultiplayerOpen(false);
+      setScreen('playing');
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'Could not join shared city.'
+        err instanceof Error ? err.message : 'Could not join shared world.'
       );
     } finally {
       setAuthBusy(false);
@@ -909,14 +1208,40 @@ export default function App() {
     setAuthError(null);
     try {
       const session = await loadSharedCity(accessToken, cityId);
+
+      // Restore any offline queued mutations cleanly before projecting onto loaded session
+      let bufferedOps: PendingMutationAction[] = [];
+      const bufferedRaw = localStorage.getItem(
+        `${PENDING_QUEUE_PREFIX}${cityId}`
+      );
+      if (bufferedRaw) {
+        try {
+          const parsed = JSON.parse(bufferedRaw) as PendingMutationAction[];
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            bufferedOps = parsed;
+          }
+        } catch {
+          localStorage.removeItem(`${PENDING_QUEUE_PREFIX}${cityId}`);
+        }
+      }
+
+      commitPendingQueue(cityId, bufferedOps);
       applyServerSession(session);
+
+      if (bufferedOps.length > 0) {
+        setSaveStatus('unsaved');
+        window.setTimeout(() => void flushPendingMutations(), 300);
+      }
+
+      await refreshCitiesAndDeletions(accessToken);
       pushToast(
         `Loaded ${session.world.cityName} (Save v${session.saveVersion})`,
         'success'
       );
       setMultiplayerOpen(false);
+      setScreen('playing');
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Failed to load city.');
+      setAuthError(err instanceof Error ? err.message : 'Failed to load world.');
     } finally {
       setAuthBusy(false);
     }
@@ -924,7 +1249,7 @@ export default function App() {
 
   const handleManualSave = useCallback(async () => {
     if (!activeCityRef.current) return;
-    if (pendingQueueRef.current.length > 0) {
+    if (pendingQueueRef.current.length > 0 || flushingRef.current) {
       await flushPendingMutations();
       return;
     }
@@ -937,21 +1262,36 @@ export default function App() {
     });
   }, [enqueueMutation, flushPendingMutations]);
 
+  const handleReturnHomeFromGame = useCallback(async () => {
+    await flushPendingMutations();
+    if (accessTokenRef.current && activeCityRef.current) {
+      await leaveSharedCity(
+        accessTokenRef.current,
+        activeCityRef.current.cityId,
+        false
+      ).catch(() => {});
+      await refreshCitiesAndDeletions(accessTokenRef.current).catch(() => {});
+    }
+    setScreen('home');
+  }, [flushPendingMutations, refreshCitiesAndDeletions]);
+
   const handleExitToLobby = async () => {
+    await flushPendingMutations();
     if (accessToken && activeCity) {
       await leaveSharedCity(accessToken, activeCity.cityId, false).catch(
         () => {}
       );
     }
     localStorage.removeItem(LAST_CITY_KEY);
-    setActiveCity(null);
-    setPendingQueue([]);
+    commitActiveCity(null);
+    commitPendingQueue(null, []);
     setSaveStatus('local-only');
-    setWorldState(createInitialCityState());
+    commitWorldState(createInitialCityState());
     if (accessToken) {
-      const list = await listMyCities(accessToken).catch(() => []);
-      setMyCities(list);
+      await refreshCitiesAndDeletions(accessToken).catch(() => {});
     }
+    setMultiplayerOpen(false);
+    setScreen('worlds');
   };
 
   const handleLeaveCityPermanently = async () => {
@@ -961,17 +1301,157 @@ export default function App() {
       await leaveSharedCity(accessToken, activeCity.cityId, true);
       localStorage.removeItem(LAST_CITY_KEY);
       localStorage.removeItem(`${PENDING_QUEUE_PREFIX}${activeCity.cityId}`);
-      setActiveCity(null);
-      setPendingQueue([]);
+      commitActiveCity(null);
+      commitPendingQueue(null, []);
       setSaveStatus('local-only');
-      setWorldState(createInitialCityState());
-      const list = await listMyCities(accessToken);
-      setMyCities(list);
+      commitWorldState(createInitialCityState());
+      await refreshCitiesAndDeletions(accessToken);
+      setMultiplayerOpen(false);
+      setScreen('worlds');
       setAuthInfo('Left the shared city group.');
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Failed to leave city.');
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  // Stage 2.5 Deletion Handlers
+  const handleRequestSoloDeleteCode = async (cityId: string) => {
+    if (!accessToken) throw new Error('Not signed in.');
+    return requestSoloWorldDeletion(accessToken, cityId);
+  };
+
+  const handleVerifySoloDeleteCode = async (
+    cityId: string,
+    challengeId: string,
+    code: string
+  ) => {
+    if (!accessToken) throw new Error('Not signed in.');
+    return verifySoloWorldDeletionCode(accessToken, cityId, challengeId, code);
+  };
+
+  const handleConfirmSoloDelete = async (
+    cityId: string,
+    challengeId: string,
+    code: string
+  ) => {
+    if (!accessToken) throw new Error('Not signed in.');
+    await confirmSoloWorldDeletion(accessToken, cityId, challengeId, code);
+    if (activeCity?.cityId === cityId) {
+      commitActiveCity(null);
+      commitPendingQueue(cityId, []);
+      commitWorldState(createInitialCityState());
+    }
+    localStorage.removeItem(`${PENDING_QUEUE_PREFIX}${cityId}`);
+    if (localStorage.getItem(LAST_CITY_KEY) === cityId) {
+      localStorage.removeItem(LAST_CITY_KEY);
+    }
+    await refreshCitiesAndDeletions(accessToken);
+    pushToast('World deleted permanently.', 'warning');
+  };
+
+  const handleRequestMultiplayerDelete = async (cityId: string) => {
+    if (!accessToken) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await requestMultiplayerWorldDeletion(accessToken, cityId);
+      await refreshCitiesAndDeletions(accessToken);
+      pushToast(
+        'Deletion request sent to all other members for approval.',
+        'info'
+      );
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Could not send deletion request.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleRespondMultiplayerDelete = async (
+    cityId: string,
+    requestId: string,
+    decision: 'approved' | 'rejected'
+  ) => {
+    if (!accessToken) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const res = await respondMultiplayerWorldDeletion(
+        accessToken,
+        cityId,
+        requestId,
+        decision
+      );
+      await refreshCitiesAndDeletions(accessToken);
+      if (res.status === 'completed') {
+        if (activeCity?.cityId === cityId) {
+          commitActiveCity(null);
+          commitPendingQueue(cityId, []);
+          commitWorldState(createInitialCityState());
+        }
+        pushToast('All members approved. World deleted permanently.', 'warning');
+      } else if (res.status === 'rejected') {
+        pushToast('Deletion request rejected. World remains safe.', 'success');
+      } else {
+        pushToast('Approval recorded. Waiting for remaining members.', 'info');
+      }
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Failed to submit response.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleCancelMultiplayerDelete = async (
+    cityId: string,
+    requestId: string
+  ) => {
+    if (!accessToken) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await cancelMultiplayerWorldDeletion(accessToken, cityId, requestId);
+      await refreshCitiesAndDeletions(accessToken);
+      pushToast('Deletion request cancelled.', 'info');
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Could not cancel request.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleDismissDeletionNotice = async (noticeId: string) => {
+    if (!accessToken) return;
+    await markDeletionNoticeRead(accessToken, noticeId).catch(() => {});
+    setDeletionNotifications((prev) => prev.filter((n) => n.id !== noticeId));
+  };
+
+  const handleConfirmExit = async () => {
+    setSavingBeforeExit(true);
+    try {
+      await flushPendingMutations();
+      if (accessTokenRef.current) {
+        await syncPlayerProfile(accessTokenRef.current, {
+          isOnline: false,
+        }).catch(() => {});
+      }
+      setExitModalOpen(false);
+      setExitedScreen(true);
+      try {
+        window.close();
+      } catch {
+        // Browsers ignore window.close() for user-opened tabs; safe exit screen handles it
+      }
+    } finally {
+      setSavingBeforeExit(false);
     }
   };
 
@@ -992,100 +1472,228 @@ export default function App() {
     [selectedStructureId, worldState.structures]
   );
 
+  const pendingApprovalCount = useMemo(
+    () =>
+      pendingDeletions.filter(
+        (req) =>
+          req.status === 'pending' &&
+          req.requestedBy !== profile?.id &&
+          req.votes.some(
+            (v) => v.playerId === profile?.id && v.decision === 'pending'
+          )
+      ).length,
+    [pendingDeletions, profile?.id]
+  );
+
+  const isPlaying = screen === 'playing';
+
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-slate-950">
+      {/* Persistent 3D World Viewport: Interactive when playing, Scenic Auto-Orbit Backdrop on Home/Menu screens */}
       <CityViewport
         worldState={worldState}
         activeTool={activeTool}
         buildRotation={buildRotation}
         selectedStructureId={selectedStructureId}
         cameraRequest={cameraRequest}
+        scenicOrbitMode={!isPlaying}
+        graphicsQuality={userSettings.graphicsQuality}
+        cameraSpeed={userSettings.cameraSpeed}
+        invertZoom={userSettings.invertZoom}
         onPlaceAt={handlePlaceAt}
         onRemoveStructure={handleRemoveStructure}
         onSelectStructure={setSelectedStructureId}
         onHoverTileChange={setHoverInfo}
       />
 
-      <GameHUD
-        worldState={worldState}
-        activeTool={activeTool}
-        activeCategory={activeCategory}
-        buildRotation={buildRotation}
-        selectedStructure={selectedStructure}
-        hoverInfo={hoverInfo}
-        economyRunning={economyRunning}
-        muted={muted}
-        toasts={toasts}
-        profile={profile}
-        activeCityId={activeCity?.cityId ?? null}
-        saveVersion={activeCity?.saveVersion ?? 1}
-        saveStatus={saveStatus}
-        lastSaveError={lastSaveError}
-        pendingCount={pendingQueue.length}
-        liveMembers={liveMembers}
-        onOpenMultiplayer={() => {
-          setAuthError(null);
-          setAuthInfo(null);
-          setMultiplayerOpen(true);
-        }}
-        onManualSave={() => void handleManualSave()}
-        onSelectCategory={handleSelectCategory}
-        onSelectTool={(tool) => {
-          setActiveTool(tool);
-          if (tool.mode !== 'inspect') setSelectedStructureId(null);
-        }}
-        onRotateBuild={() =>
-          setBuildRotation((r) => ((r + 1) % 4) as 0 | 1 | 2 | 3)
-        }
-        onCameraPreset={(preset) =>
-          setCameraRequest((prev) => ({ preset, seq: (prev?.seq ?? 0) + 1 }))
-        }
-        onTimeChange={(hour) => {
-          setWorldState((prev) => ({ ...prev, timeOfDay: hour }));
-          if (activeCityRef.current) {
-            enqueueMutation({
-              opId: makeOpId(),
-              type: 'sync_settings',
+      {screen === 'boot' && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/90 text-white">
+          <div className="text-center space-y-2">
+            <div className="font-display text-2xl font-extrabold tracking-tight">
+              DREAM <span className="text-sky-400">CITY</span>
+            </div>
+            <p className="text-xs text-slate-400">Restoring your session...</p>
+          </div>
+        </div>
+      )}
+
+      {screen === 'auth' && (
+        <AuthScreen
+          supabaseConfigured={isSupabaseBrowserConfigured}
+          serverHealth={serverHealth}
+          busy={authBusy}
+          authError={authError}
+          authInfo={authInfo}
+          onLogin={handleLogin}
+          onRegister={handleRegister}
+          onResetPassword={handleResetPassword}
+          onEnterLocalPreview={
+            !isSupabaseBrowserConfigured || !serverHealth?.supabaseAdminConfigured
+              ? () => setScreen('home')
+              : undefined
+          }
+        />
+      )}
+
+      {screen === 'home' && (
+        <HomePage
+          profile={profile}
+          language={userSettings.language}
+          pendingApprovalCount={pendingApprovalCount}
+          notifications={deletionNotifications}
+          onStartGame={() => {
+            setAuthError(null);
+            if (accessToken) void handleRefreshCities();
+            setScreen('worlds');
+          }}
+          onOpenSettings={() => setScreen('settings')}
+          onOpenProfile={() => {
+            setAuthError(null);
+            setAuthInfo(null);
+            setScreen('profile');
+          }}
+          onOpenExit={() => setExitModalOpen(true)}
+        />
+      )}
+
+      {screen === 'worlds' && (
+        <MyWorldsScreen
+          profile={profile}
+          language={userSettings.language}
+          cities={myCities}
+          pendingRequests={pendingDeletions}
+          notifications={deletionNotifications}
+          busy={authBusy}
+          error={authError}
+          onBack={() => setScreen('home')}
+          onRefresh={handleRefreshCities}
+          onCreateWorld={handleCreateCity}
+          onJoinWorld={handleJoinCity}
+          onOpenWorld={handleOpenCity}
+          onEnterLocalStage1={() => {
+            commitActiveCity(null);
+            commitPendingQueue(null, []);
+            commitWorldState(createInitialCityState());
+            setScreen('playing');
+          }}
+          onRequestSoloDeleteCode={handleRequestSoloDeleteCode}
+          onVerifySoloDeleteCode={handleVerifySoloDeleteCode}
+          onConfirmSoloDelete={handleConfirmSoloDelete}
+          onRequestMultiplayerDelete={handleRequestMultiplayerDelete}
+          onRespondMultiplayerDelete={handleRespondMultiplayerDelete}
+          onCancelMultiplayerDelete={handleCancelMultiplayerDelete}
+          onDismissNotice={handleDismissDeletionNotice}
+        />
+      )}
+
+      {screen === 'settings' && (
+        <SettingsScreen
+          settings={userSettings}
+          onUpdateSettings={handleUpdateSettings}
+          onBack={() => setScreen('home')}
+        />
+      )}
+
+      {screen === 'profile' && (
+        <ProfileScreen
+          profile={profile}
+          myCities={myCities}
+          busy={authBusy}
+          authError={authError}
+          authInfo={authInfo}
+          onUpdateProfile={handleUpdateProfile}
+          onResetPassword={handleResetPassword}
+          onOpenSettings={() => setScreen('settings')}
+          onLogout={handleLogout}
+          onBack={() => setScreen('home')}
+        />
+      )}
+
+      {isPlaying && (
+        <GameHUD
+          worldState={worldState}
+          activeTool={activeTool}
+          activeCategory={activeCategory}
+          buildRotation={buildRotation}
+          selectedStructure={selectedStructure}
+          hoverInfo={hoverInfo}
+          economyRunning={economyRunning}
+          muted={!userSettings.sfxEnabled}
+          toasts={toasts}
+          profile={profile}
+          activeCityId={activeCity?.cityId ?? null}
+          saveVersion={activeCity?.saveVersion ?? 1}
+          saveStatus={saveStatus}
+          lastSaveError={lastSaveError}
+          pendingCount={pendingQueue.length}
+          liveMembers={liveMembers}
+          onOpenMultiplayer={() => {
+            setAuthError(null);
+            setAuthInfo(null);
+            setMultiplayerOpen(true);
+          }}
+          onManualSave={() => void handleManualSave()}
+          onSelectCategory={handleSelectCategory}
+          onSelectTool={(tool) => {
+            setActiveTool(tool);
+            if (tool.mode !== 'inspect') setSelectedStructureId(null);
+          }}
+          onRotateBuild={() =>
+            setBuildRotation((r) => ((r + 1) % 4) as 0 | 1 | 2 | 3)
+          }
+          onCameraPreset={(preset) =>
+            setCameraRequest((prev) => ({ preset, seq: (prev?.seq ?? 0) + 1 }))
+          }
+          onTimeChange={(hour) => {
+            const updated = commitWorldState((prev) => ({
+              ...prev,
               timeOfDay: hour,
-              autoCycleTime: worldStateRef.current.autoCycleTime,
-              weather: worldStateRef.current.weather,
-            });
-          }
-        }}
-        onToggleAutoTime={() => {
-          const nextAuto = !worldStateRef.current.autoCycleTime;
-          setWorldState((prev) => ({
-            ...prev,
-            autoCycleTime: nextAuto,
-          }));
-          if (activeCityRef.current) {
-            enqueueMutation({
-              opId: makeOpId(),
-              type: 'sync_settings',
-              timeOfDay: worldStateRef.current.timeOfDay,
-              autoCycleTime: nextAuto,
-              weather: worldStateRef.current.weather,
-            });
-          }
-        }}
-        onWeatherChange={(weather: WeatherType) => {
-          setWorldState((prev) => ({ ...prev, weather }));
-          if (activeCityRef.current) {
-            enqueueMutation({
-              opId: makeOpId(),
-              type: 'sync_settings',
-              timeOfDay: worldStateRef.current.timeOfDay,
-              autoCycleTime: worldStateRef.current.autoCycleTime,
-              weather,
-            });
-          }
-        }}
-        onExpandLand={handleExpandLand}
-        onRemoveStructure={handleRemoveStructure}
-        onDeselectStructure={() => setSelectedStructureId(null)}
-        onToggleEconomy={() => setEconomyRunning((v) => !v)}
-        onToggleMute={handleToggleMute}
-      />
+            }));
+            if (activeCityRef.current) {
+              enqueueMutation({
+                opId: makeOpId(),
+                type: 'sync_settings',
+                timeOfDay: hour,
+                autoCycleTime: updated.autoCycleTime,
+                weather: updated.weather,
+              });
+            }
+          }}
+          onToggleAutoTime={() => {
+            const updated = commitWorldState((prev) => ({
+              ...prev,
+              autoCycleTime: !prev.autoCycleTime,
+            }));
+            if (activeCityRef.current) {
+              enqueueMutation({
+                opId: makeOpId(),
+                type: 'sync_settings',
+                timeOfDay: updated.timeOfDay,
+                autoCycleTime: updated.autoCycleTime,
+                weather: updated.weather,
+              });
+            }
+          }}
+          onWeatherChange={(weather: WeatherType) => {
+            const updated = commitWorldState((prev) => ({ ...prev, weather }));
+            if (activeCityRef.current) {
+              enqueueMutation({
+                opId: makeOpId(),
+                type: 'sync_settings',
+                timeOfDay: updated.timeOfDay,
+                autoCycleTime: updated.autoCycleTime,
+                weather,
+              });
+            }
+          }}
+          onExpandLand={handleExpandLand}
+          onRemoveStructure={handleRemoveStructure}
+          onDeselectStructure={() => setSelectedStructureId(null)}
+          onToggleEconomy={() => setEconomyRunning((v) => !v)}
+          onToggleMute={handleToggleMute}
+          onReturnHome={() => void handleReturnHomeFromGame()}
+        />
+      )}
 
       <MultiplayerModal
         open={multiplayerOpen}
@@ -1107,14 +1715,29 @@ export default function App() {
         onRegister={handleRegister}
         onResetPassword={handleResetPassword}
         onLogout={handleLogout}
-        onUpdateDisplayName={handleUpdateDisplayName}
+        onUpdateDisplayName={(displayName) =>
+          handleUpdateProfile({ displayName })
+        }
         onRefreshCities={handleRefreshCities}
-        onCreateCity={handleCreateCity}
+        onCreateCity={(name) => handleCreateCity(name, 'multiplayer')}
         onJoinCity={handleJoinCity}
         onOpenCity={handleOpenCity}
         onManualSave={handleManualSave}
         onExitToLobby={handleExitToLobby}
         onLeaveCityPermanently={handleLeaveCityPermanently}
+      />
+
+      <ExitConfirmModal
+        open={exitModalOpen}
+        exited={exitedScreen}
+        savingBeforeExit={savingBeforeExit}
+        hasActiveSession={Boolean(profile)}
+        onConfirmExit={handleConfirmExit}
+        onCancel={() => setExitModalOpen(false)}
+        onReturnToHome={() => {
+          setExitedScreen(false);
+          setScreen('home');
+        }}
       />
     </main>
   );

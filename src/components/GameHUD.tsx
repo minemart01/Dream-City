@@ -10,6 +10,7 @@ import {
   Compass,
   Expand,
   Hammer,
+  Home,
   Info,
   MousePointer,
   Pause,
@@ -76,6 +77,7 @@ interface GameHUDProps {
   onDeselectStructure: () => void;
   onToggleEconomy: () => void;
   onToggleMute: () => void;
+  onReturnHome?: () => void;
 }
 
 function formatHour(hour: number): string {
@@ -117,6 +119,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onDeselectStructure,
   onToggleEconomy,
   onToggleMute,
+  onReturnHome,
 }) => {
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [showGuideModal, setShowGuideModal] = useState(false);
@@ -163,6 +166,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
       <header className="pointer-events-none fixed top-4 left-4 right-4 z-20 flex flex-wrap items-center justify-between gap-3">
         <div className="pointer-events-auto flex flex-wrap items-center gap-4 rounded-xl bg-slate-950/92 px-4 py-2.5 border border-white/10 shadow-xl">
           <div className="flex items-center gap-2.5 pr-3 border-r border-white/10">
+            {onReturnHome && (
+              <button
+                type="button"
+                onClick={onReturnHome}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white transition-colors"
+                title="Return to Home Page"
+                aria-label="Return to Home Page"
+              >
+                <Home className="w-4 h-4" />
+              </button>
+            )}
             <span className="font-display text-base font-extrabold tracking-tight text-white whitespace-nowrap max-w-[160px] truncate">
               {worldState.cityName}
             </span>

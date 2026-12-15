@@ -102,21 +102,49 @@ export interface ToastNotice {
 
 // ---------- Stage 2: Authentication, Persistence & 3-Player Multiplayer ----------
 
+export type GameMode = 'solo' | 'multiplayer';
+
+export type GraphicsQuality = 'low' | 'medium' | 'high';
+
+export type AppLanguage = 'en' | 'hi' | 'es' | 'fr';
+
+export type AvatarIconId =
+  | 'city'
+  | 'crown'
+  | 'trees'
+  | 'tractor'
+  | 'building'
+  | 'compass';
+
+export interface UserSettings {
+  theme: 'dark' | 'light';
+  musicEnabled: boolean;
+  sfxEnabled: boolean;
+  graphicsQuality: GraphicsQuality;
+  language: AppLanguage;
+  cameraSpeed: number;
+  invertZoom: boolean;
+}
+
 export interface PlayerProfile {
   id: string;
   email: string;
   displayName: string;
   avatarColor: string;
+  avatarIcon?: AvatarIconId;
   personalBalance: number;
   totalActions: number;
+  totalPlayTimeSeconds?: number;
   isOnline: boolean;
   lastSeenAt: string;
+  createdAt?: string;
 }
 
 export interface CityMemberInfo {
   playerId: string;
   displayName: string;
   avatarColor: string;
+  avatarIcon?: AvatarIconId;
   role: 'owner' | 'member';
   isOnline: boolean;
   lastActiveAt: string;
@@ -137,12 +165,17 @@ export interface CitySummary {
   name: string;
   inviteCode: string;
   ownerId: string;
+  gameMode: GameMode;
   memberCount: number;
   maxPlayers: number;
   saveVersion: number;
   treasury: number;
   population: number;
   unlockedRadius: number;
+  createdAt: string;
+  lastPlayedAt: string;
+  playTimeSeconds: number;
+  status: 'new' | 'played';
   updatedAt: string;
 }
 
@@ -150,12 +183,54 @@ export interface PersistentCitySession {
   cityId: string;
   inviteCode: string;
   ownerId: string;
+  gameMode?: GameMode;
+  maxPlayers?: number;
+  playTimeSeconds?: number;
   saveVersion: number;
   schemaVersion: number;
   updatedAt: string;
   members: CityMemberInfo[];
   recentLogs: CitySaveLogEntry[];
   world: CityWorldState;
+}
+
+export interface SoloDeleteChallenge {
+  challengeId: string;
+  cityId: string;
+  cityName: string;
+  code: string;
+  expiresAt: string;
+  verified?: boolean;
+}
+
+export interface CityDeletionVote {
+  playerId: string;
+  displayName: string;
+  avatarColor: string;
+  decision: 'pending' | 'approved' | 'rejected';
+  respondedAt: string | null;
+}
+
+export interface CityDeletionRequest {
+  id: string;
+  cityId: string;
+  cityName: string;
+  requestedBy: string;
+  requesterName: string;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'completed';
+  createdAt: string;
+  resolvedAt: string | null;
+  votes: CityDeletionVote[];
+}
+
+export interface DeletionNotification {
+  id: string;
+  cityId: string;
+  cityName: string;
+  type: 'pending_approval' | 'approved_deleted' | 'rejected' | 'cancelled';
+  message: string;
+  createdAt: string;
+  request?: CityDeletionRequest;
 }
 
 export type SaveSyncStatus =
@@ -174,6 +249,7 @@ export type PendingMutationAction =
       gx: number;
       gz: number;
       rotation: 0 | 1 | 2 | 3;
+      structureId?: string;
     }
   | {
       opId: string;

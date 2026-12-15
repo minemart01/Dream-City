@@ -16,6 +16,7 @@ import {
   ActiveTool,
   CameraPreset,
   CityWorldState,
+  GraphicsQuality,
   PlacedStructure,
 } from '../game/types';
 import {
@@ -36,6 +37,10 @@ interface CityViewportProps {
   buildRotation: 0 | 1 | 2 | 3;
   selectedStructureId: string | null;
   cameraRequest: { preset: CameraPreset; seq: number } | null;
+  scenicOrbitMode?: boolean;
+  graphicsQuality?: GraphicsQuality;
+  cameraSpeed?: number;
+  invertZoom?: boolean;
   onPlaceAt: (gx: number, gz: number) => void;
   onRemoveStructure: (id: string) => void;
   onSelectStructure: (id: string | null) => void;
@@ -93,6 +98,10 @@ export const CityViewport: React.FC<CityViewportProps> = ({
   buildRotation,
   selectedStructureId,
   cameraRequest,
+  scenicOrbitMode = false,
+  graphicsQuality = 'high',
+  cameraSpeed = 1,
+  invertZoom = false,
   onPlaceAt,
   onRemoveStructure,
   onSelectStructure,
@@ -106,6 +115,10 @@ export const CityViewport: React.FC<CityViewportProps> = ({
   const activeToolRef = useRef(activeTool);
   const rotationRef = useRef(buildRotation);
   const selectedIdRef = useRef(selectedStructureId);
+  const scenicOrbitRef = useRef(scenicOrbitMode);
+  const graphicsQualityRef = useRef<GraphicsQuality>(graphicsQuality);
+  const cameraSpeedRef = useRef(cameraSpeed);
+  const invertZoomRef = useRef(invertZoom);
   const callbacksRef = useRef({
     onPlaceAt,
     onRemoveStructure,
@@ -117,6 +130,10 @@ export const CityViewport: React.FC<CityViewportProps> = ({
   activeToolRef.current = activeTool;
   rotationRef.current = buildRotation;
   selectedIdRef.current = selectedStructureId;
+  scenicOrbitRef.current = scenicOrbitMode;
+  graphicsQualityRef.current = graphicsQuality;
+  cameraSpeedRef.current = cameraSpeed;
+  invertZoomRef.current = invertZoom;
   callbacksRef.current = {
     onPlaceAt,
     onRemoveStructure,
@@ -129,6 +146,7 @@ export const CityViewport: React.FC<CityViewportProps> = ({
   const rebuildBoundaryRef = useRef<(() => void) | null>(null);
   const rebuildSelectionRef = useRef<(() => void) | null>(null);
   const applyCameraPresetRef = useRef<((preset: CameraPreset) => void) | null>(null);
+  const applyGraphicsQualityRef = useRef<((q: GraphicsQuality) => void) | null>(null);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -246,6 +264,30 @@ export const CityViewport: React.FC<CityViewportProps> = ({
     const rimLight = new THREE.DirectionalLight(0xcbe8ff, 0.45);
     rimLight.position.set(-40, 28, -45);
     scene.add(rimLight);
+
+    applyGraphicsQualityRef.current = (q: GraphicsQuality) => {
+      if (isSoftwareGl) {
+        renderer.setPixelRatio(1);
+        renderer.shadowMap.enabled = false;
+        sunLight.castShadow = false;
+        return;
+      }
+      if (q === 'low') {
+        renderer.setPixelRatio(1);
+        renderer.shadowMap.enabled = false;
+        sunLight.castShadow = false;
+      } else if (q === 'medium') {
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.35));
+        renderer.shadowMap.enabled = true;
+        sunLight.castShadow = true;
+      } else {
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.shadowMap.enabled = true;
+        sunLight.castShadow = true;
+      }
+      renderer.shadowMap.needsUpdate = true;
+    };
+    applyGraphicsQualityRef.current(graphicsQualityRef.current);
 
     // Procedural textures & materials
     const textures: ProceduralTextureBank = createProceduralTextureBank(renderer);
@@ -824,11 +866,16 @@ export const CityViewport: React.FC<CityViewportProps> = ({
     };
 
     const onPointerDown = (e: PointerEvent) => {
+      if (scenicOrbitRef.current) return;
       if (e.button !== 0) return;
       pointerDownPos = { x: e.clientX, y: e.clientY };
     };
 
     const onPointerMove = (e: PointerEvent) => {
+      if (scenicOrbitRef.current) {
+        ghostGroup.visible = false;
+        return;
+      }
       const now = performance.now();
       if (now - lastHoverTime < 28) return;
       lastHoverTime = now;
@@ -836,6 +883,7 @@ export const CityViewport: React.FC<CityViewportProps> = ({
     };
 
     const onPointerUp = (e: PointerEvent) => {
+      if (scenicOrbitRef.current) return;
       if (e.button !== 0) return;
       const dist = Math.hypot(
         e.clientX - pointerDownPos.x,
@@ -917,25 +965,46 @@ export const CityViewport: React.FC<CityViewportProps> = ({
       frameId = window.setTimeout(poll, 5);
     };
 
+    let scenicElapsed = 0;
+
     const tick = () => {
       if (disposed) return;
       const dt = Math.min(clock.getDelta(), 0.08);
       const state = worldStateRef.current;
+      const isScenic = scenicOrbitRef.current;
 
       // Grid helper visibility
-      gridHelperGroup.visible = activeToolRef.current.mode !== 'inspect';
+      gridHelperGroup.visible =
+        !isScenic && activeToolRef.current.mode !== 'inspect';
+      if (isScenic) {
+        ghostGroup.visible = false;
+        controls.enabled = false;
+        scenicElapsed += dt;
+        const angle = 0.65 + scenicElapsed * 0.085;
+        controls.target.set(0, 0.5, 0);
+        camera.position.set(
+          Math.cos(angle) * 44,
+          25 + Math.sin(scenicElapsed * 0.25) * 2.5,
+          Math.sin(angle) * 44
+        );
+      } else {
+        controls.enabled = true;
+        controls.zoomSpeed = invertZoomRef.current ? -1 : 1;
+        controls.panSpeed = cameraSpeedRef.current;
+      }
 
       // Keyboard Panning (WASD / Arrow keys) & Q/E Orbit
-      const panSpeed = 38 * dt;
+      const panSpeed = 38 * cameraSpeedRef.current * dt;
       if (
-        keysDown.has('KeyW') ||
-        keysDown.has('ArrowUp') ||
-        keysDown.has('KeyS') ||
-        keysDown.has('ArrowDown') ||
-        keysDown.has('KeyA') ||
-        keysDown.has('ArrowLeft') ||
-        keysDown.has('KeyD') ||
-        keysDown.has('ArrowRight')
+        !isScenic &&
+        (keysDown.has('KeyW') ||
+          keysDown.has('ArrowUp') ||
+          keysDown.has('KeyS') ||
+          keysDown.has('ArrowDown') ||
+          keysDown.has('KeyA') ||
+          keysDown.has('ArrowLeft') ||
+          keysDown.has('KeyD') ||
+          keysDown.has('ArrowRight'))
       ) {
         camTransition = null;
         camera.getWorldDirection(_camForward);
@@ -959,9 +1028,10 @@ export const CityViewport: React.FC<CityViewportProps> = ({
         controls.target.z = THREE.MathUtils.clamp(controls.target.z, -85, 85);
       }
 
-      if (keysDown.has('KeyQ') || keysDown.has('KeyE')) {
+      if (!isScenic && (keysDown.has('KeyQ') || keysDown.has('KeyE'))) {
         camTransition = null;
-        const rotAngle = (keysDown.has('KeyQ') ? 1 : -1) * 1.35 * dt;
+        const rotAngle =
+          (keysDown.has('KeyQ') ? 1 : -1) * 1.35 * cameraSpeedRef.current * dt;
         const offset = camera.position.clone().sub(controls.target);
         offset.applyAxisAngle(camera.up, rotAngle);
         camera.position.copy(controls.target).add(offset);
@@ -1182,6 +1252,10 @@ export const CityViewport: React.FC<CityViewportProps> = ({
     }
   }, [cameraRequest]);
 
+  useEffect(() => {
+    applyGraphicsQualityRef.current?.(graphicsQuality);
+  }, [graphicsQuality]);
+
   if (webglError) {
     return (
       <div className="w-full h-full flex items-center justify-center bg-slate-900 text-slate-200 p-6 text-center">
@@ -1196,7 +1270,9 @@ export const CityViewport: React.FC<CityViewportProps> = ({
   return (
     <div
       ref={mountRef}
-      className="w-full h-full cursor-crosshair touch-none"
+      className={`w-full h-full touch-none ${
+        scenicOrbitMode ? 'cursor-default' : 'cursor-crosshair'
+      }`}
       aria-label="Dream City 3D World Viewport"
     />
   );

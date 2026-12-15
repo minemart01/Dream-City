@@ -1,8 +1,9 @@
-import { STRUCTURE_CATALOG } from './catalog.ts';
+import { LAND_EXPANSION_TIERS, STRUCTURE_CATALOG } from './catalog.ts';
 import type {
   CityMetrics,
   CityTreeProp,
   CityWorldState,
+  PendingMutationAction,
   PlacedStructure,
   StructureKind,
 } from './types.ts';
@@ -155,12 +156,22 @@ export function canPlaceStructure(
   return { ok: true };
 }
 
+export function makeStructureId(
+  kind: StructureKind,
+  gx: number,
+  gz: number
+): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `str_${kind}_${gx}_${gz}_${Date.now()}_${rand}`;
+}
+
 export function placeStructureInState(
   state: CityWorldState,
   kind: StructureKind,
   gx: number,
   gz: number,
-  rotation: 0 | 1 | 2 | 3
+  rotation: 0 | 1 | 2 | 3,
+  explicitId?: string
 ): { nextState: CityWorldState; placed: PlacedStructure } | null {
   const check = canPlaceStructure(state, kind, gx, gz, rotation);
   if (!check.ok) return null;
@@ -177,7 +188,7 @@ export function placeStructureInState(
   }
 
   const placed: PlacedStructure = {
-    id: `${kind}_${gx}_${gz}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    id: explicitId || makeStructureId(kind, gx, gz),
     kind,
     gx,
     gz,
@@ -223,6 +234,127 @@ export function removeStructureInState(
       metrics: recomputeMetrics(nextStructures, nextTreasury),
     },
   };
+}
+
+export function applyMutationActionToWorld(
+  state: CityWorldState,
+  action: PendingMutationAction
+): { nextState: CityWorldState; applied: boolean; reason?: string } {
+  if (action.type === 'build') {
+    const check = canPlaceStructure(
+      state,
+      action.kind,
+      action.gx,
+      action.gz,
+      action.rotation
+    );
+    if (!check.ok) {
+      return { nextState: state, applied: false, reason: check.reason };
+    }
+    const res = placeStructureInState(
+      state,
+      action.kind,
+      action.gx,
+      action.gz,
+      action.rotation,
+      action.structureId
+    );
+    if (!res) {
+      return {
+        nextState: state,
+        applied: false,
+        reason: 'Could not place structure.',
+      };
+    }
+    return { nextState: res.nextState, applied: true };
+  }
+
+  if (action.type === 'remove') {
+    const res = removeStructureInState(state, action.structureId);
+    if (!res) {
+      return {
+        nextState: state,
+        applied: false,
+        reason: 'Structure was already removed.',
+      };
+    }
+    return { nextState: res.nextState, applied: true };
+  }
+
+  if (action.type === 'expand_land') {
+    const currentIdx = LAND_EXPANSION_TIERS.findIndex(
+      (t) => t.radius === state.unlockedRadius
+    );
+    const nextTier = LAND_EXPANSION_TIERS[currentIdx + 1];
+    if (!nextTier || nextTier.radius !== action.targetRadius) {
+      return {
+        nextState: state,
+        applied: false,
+        reason: 'Land expansion tier already applied.',
+      };
+    }
+    if (state.metrics.treasury < nextTier.cost) {
+      return {
+        nextState: state,
+        applied: false,
+        reason: 'Insufficient treasury for land expansion.',
+      };
+    }
+    return {
+      applied: true,
+      nextState: {
+        ...state,
+        unlockedRadius: nextTier.radius,
+        metrics: {
+          ...state.metrics,
+          treasury: state.metrics.treasury - nextTier.cost,
+        },
+      },
+    };
+  }
+
+  if (action.type === 'cycle_income') {
+    const cycles = Math.max(1, Math.min(5, Math.floor(Number(action.cycles) || 1)));
+    const delta = state.metrics.netIncomePerCycle * cycles;
+    return {
+      applied: true,
+      nextState: {
+        ...state,
+        metrics: {
+          ...state.metrics,
+          treasury: Math.max(0, state.metrics.treasury + delta),
+        },
+      },
+    };
+  }
+
+  if (action.type === 'sync_settings' || action.type === 'manual_save') {
+    return {
+      applied: true,
+      nextState: {
+        ...state,
+        timeOfDay: action.timeOfDay,
+        autoCycleTime: action.autoCycleTime,
+        weather: action.weather,
+      },
+    };
+  }
+
+  return { nextState: state, applied: false, reason: 'Unknown mutation action.' };
+}
+
+export function applyMutationQueueToWorld(
+  baseWorld: CityWorldState,
+  queue: PendingMutationAction[]
+): CityWorldState {
+  let current = baseWorld;
+  for (const op of queue) {
+    const res = applyMutationActionToWorld(current, op);
+    if (res.applied) {
+      current = res.nextState;
+    }
+  }
+  return current;
 }
 
 export function computeRoadMask(
